@@ -2,6 +2,7 @@ import base64
 from datetime import datetime
 from io import BytesIO
 from zoneinfo import ZoneInfo
+import altair as alt
 import pandas as pd
 import requests
 import streamlit as st
@@ -100,11 +101,44 @@ def analiza(dane, prog_wol):
                        "panika": r1 < 0 and ost["Wolumen"] >= prog_wol * typowy})
     return dni[-1], wyniki, braki
 
+def mapa(dane, wyniki):
+    w_nazwie = {w["Spółka"]: w for w in wyniki}
+    kafle = ""
+    for nazwa in dane:
+        w = w_nazwie.get(nazwa)
+        tlo = "#4a5266" if w is None else ("#1f9d63" if w["r1"] >= 0 else "#d0455a")
+        ramka = "#f2b93b" if w and w["sygnał"] else tlo
+        opis = "brak danych" if w is None else f"{w['r1']:+.1%}".replace(".", ",")
+        kafle += (f'<div style="background:{tlo};border:3px solid {ramka};border-radius:12px;'
+                  f'padding:8px 2px;text-align:center;color:#fff"><b>{nazwa}</b><br><small>{opis}</small></div>')
+    st.markdown(f'<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px">{kafle}</div>',
+                unsafe_allow_html=True)
+
+def wykres(df, kurs):
+    d = df.tail(20).reset_index()
+    d.columns = ["Data", *df.columns]
+    d["Dzień"] = d["Data"].dt.strftime("%d.%m")
+    d["Kolor"] = ["#1f9d63" if z >= o else "#d0455a" for o, z in zip(d["Otwarcie"], d["Zamknięcie"])]
+    baza = alt.Chart(d).encode(x=alt.X("Dzień:O", sort=None, title=None),
+                               color=alt.Color("Kolor:N", scale=None))
+    skala = alt.Scale(zero=False)
+    knoty = baza.mark_rule().encode(y=alt.Y("Minimum:Q", scale=skala, title=None), y2="Maksimum:Q")
+    swiece = baza.mark_bar(size=9).encode(y=alt.Y("Otwarcie:Q", scale=skala), y2="Zamknięcie:Q")
+    cel = alt.Chart(pd.DataFrame({"cel": [kurs * 1.05]})).mark_rule(
+        color="#f2b93b", strokeDash=[6, 4]).encode(y="cel:Q")
+    st.altair_chart((knoty + swiece + cel).properties(height=240), width="stretch")
+    prev = df["Wolumen"].iloc[-21:-1]
+    mediana = prev[prev <= 3 * prev.median()].median()
+    slupki = baza.mark_bar(size=9).encode(y=alt.Y("Wolumen:Q", title=None, axis=alt.Axis(format="~s")))
+    linia = alt.Chart(pd.DataFrame({"m": [mediana]})).mark_rule(color="#888").encode(y="m:Q")
+    st.altair_chart((slupki + linia).properties(height=110), width="stretch")
+    st.caption("Żółta linia: cel +5%. Na dole wolumen i jego mediana.")
+
 st.set_page_config(page_title="Skaner WIG20", page_icon="📉")
 st.title("Skaner WIG20")
 prog = st.number_input("Próg wolumenu (× mediana)", 1.0, 5.0, 1.5, 0.1)
 
-if st.button("Sprawdź giełdę", type="primary", use_container_width=True):
+if st.button("Sprawdź giełdę", type="primary", width="stretch"):
     with st.spinner("Pobieram notowania…"):
         dane, bez_nowych = pobierz()
         dzien, wyniki, braki = analiza(dane, prog)
@@ -130,18 +164,28 @@ if st.button("Sprawdź giełdę", type="primary", use_container_width=True):
     if wyniki:
         rynek = sum(w["r1"] for w in wyniki) / len(wyniki)
         sygnaly = [w for w in wyniki if w["sygnał"]]
+        st.subheader("Mapa rynku")
+        mapa(dane, wyniki)
         st.subheader(f"Sygnały: {len(sygnaly)}")
         if not sygnaly:
             st.info("Żadna sprawdzona spółka nie spełnia warunku spadku.")
         tak = lambda x: "✅" if x else "❌"
         for w in sorted(sygnaly, key=lambda w: w["r1"]):
-            with st.expander(f"{w['Spółka']}: {w['r1']:+.1%} (1 d), {w['r3']:+.1%} (3 d)", expanded=True):
-                st.write(f"{tak(w['odch'] <= -2)} Nietypowy spadek: {w['odch']:.1f} odchylenia")
-                st.write(f"{tak(w['panika'])} Paniczny wolumen: {w['wol']:.2f}× mediany")
-                st.write(f"{tak(w['pozycja'] >= 0.5)} Kupujący wracają: kurs w {w['pozycja']:.0%} zakresu dnia")
+            nazwa = w["Spółka"]
+            filtry = [(w["odch"] <= -2, f"Nietypowy spadek: {w['odch']:.1f} odchylenia"),
+                      (w["panika"], f"Paniczny wolumen: {w['wol']:.2f}× mediany"),
+                      (w["pozycja"] >= 0.5, f"Kupujący wracają: kurs w {w['pozycja']:.0%} zakresu dnia")]
+            with st.container(border=True):
+                lewa, prawa = st.columns([3, 1])
+                lewa.markdown(f"### {nazwa}")
+                lewa.markdown(f"**{w['Kurs']:.2f} zł** · :red[{w['r1']:+.1%} (1 d) · {w['r3']:+.1%} (3 d)]")
+                prawa.metric("Filtry", f"{sum(bool(f) for f, _ in filtry)}/3")
+                wykres(dane[nazwa], w["Kurs"])
+                for spelniony, opis in filtry:
+                    st.write(f"{tak(spelniony)} {opis}")
                 st.write(f"Otoczenie: średnia spółek {rynek:+.1%}")
                 st.write("❓ Fundamenty i wiadomości: sprawdź ręcznie")
-                st.link_button("Wiadomości o spółce", f"https://www.bankier.pl/gielda/notowania/akcje/{w['Spółka']}/wiadomosci")
+                st.link_button("Wiadomości o spółce", f"https://www.bankier.pl/gielda/notowania/akcje/{nazwa}/wiadomosci")
                 st.write(f"Cel +5% od obecnego kursu: {w['Kurs'] * 1.05:.2f} zł (15 sesji)")
         st.subheader("Wszystkie spółki")
         tab = pd.DataFrame(wyniki).sort_values("r1")
