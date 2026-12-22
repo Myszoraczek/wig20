@@ -1,14 +1,54 @@
+import base64
 from datetime import datetime
+from io import BytesIO
 from zoneinfo import ZoneInfo
 import pandas as pd
+import requests
 import streamlit as st
 import yfinance as yf
+from openpyxl import Workbook
 
 STARE = {"EBP": "SPL", "MDV": "CCC"}  # zapasowe symbole po zmianie nazwy
 
-@st.cache_data
+API = "https://api.github.com/repos/Myszoraczek/wig20/contents/historia.xlsx"
+
+def token():
+    try:
+        return st.secrets["GITHUB_TOKEN"]
+    except Exception:
+        return None
+
+def github(metoda, **kw):
+    naglowki = {"Authorization": f"Bearer {token()}", "Accept": "application/vnd.github+json"}
+    r = requests.request(metoda, API, headers=naglowki, timeout=30, **kw)
+    r.raise_for_status()
+    return r.json()
+
 def historia():
-    return pd.read_excel("historia.xlsx", sheet_name=None, parse_dates=["Data"])
+    zrodlo = "historia.xlsx"
+    if token():
+        zrodlo = BytesIO(base64.b64decode(github("GET")["content"]))
+    return pd.read_excel(zrodlo, sheet_name=None, parse_dates=["Data"])
+
+def do_excela(dane):
+    wb = Workbook()
+    wb.remove(wb.active)
+    for nazwa, df in dane.items():
+        ws = wb.create_sheet(nazwa)
+        ws.append(["Data", *df.columns, "Zmiana %"])
+        for i, (data, r) in enumerate(df.iterrows(), start=2):
+            ws.append([data.date(), *[float(x) for x in r], f"=E{i}/E{i-1}-1" if i > 2 else None])
+            ws.cell(i, 1).number_format = "yyyy-mm-dd"
+            ws.cell(i, 7).number_format = "0.00%"
+        ws.column_dimensions["A"].width = 12
+    bufor = BytesIO()
+    wb.save(bufor)
+    return bufor.getvalue()
+
+def zapisz(plik):
+    sha = github("GET")["sha"]
+    github("PUT", json={"message": "Aktualizacja z aplikacji", "sha": sha,
+                        "content": base64.b64encode(plik).decode()})
 
 def biezace(nazwa):
     for s in [nazwa, STARE.get(nazwa)]:
@@ -34,7 +74,7 @@ def pobierz():
         else:
             df = nowe[df.columns].combine_first(df)
         # sesje bez obrotu to błąd źródła: usuwamy, niczego nie szacujemy
-        dane[nazwa] = df[df["Wolumen"] > 0].dropna()
+        dane[nazwa] = df[df["Wolumen"] > 0].dropna().sort_index().tail(21)
     return dane, bez_nowych
 
 def analiza(dane, prog_wol):
@@ -68,6 +108,17 @@ if st.button("Sprawdź giełdę", type="primary", use_container_width=True):
     with st.spinner("Pobieram notowania…"):
         dane, bez_nowych = pobierz()
         dzien, wyniki, braki = analiza(dane, prog)
+    plik = do_excela(dane)
+    if len(bez_nowych) < len(dane):
+        if token():
+            try:
+                zapisz(plik)
+                st.success("Historia w pliku zaktualizowana.")
+            except Exception as e:
+                st.error(f"Nie udało się zapisać historii: {e}")
+        else:
+            st.warning("Brak GITHUB_TOKEN: historia nie została zapisana na stałe.")
+    st.download_button("Pobierz Excel", plik, "historia.xlsx", on_click="ignore")
     teraz = datetime.now(ZoneInfo("Europe/Warsaw"))
     st.write(f"Ostatnia sesja w danych: **{dzien:%d.%m.%Y}**")
     if bez_nowych:
